@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """
-Auto-update bridge_days.yaml from government announcements.
+Propose holiday updates for src/vn_market_calendar/data/vn_holidays.yaml.
 
-Called by .github/workflows/auto-holidays.yml on Oct 1 each year.
-Fetches confirmed bridge days from Nager.Date (public holiday API) and
-appends estimates for the next 2 years if not already present.
+Called by .github/workflows/auto-holidays.yml on Oct 1 each year. The workflow
+opens a pull request with the result, so a maintainer can check every new date
+against the official HOSE/HNX closure notices before merging.
+
+For each target year the script fetches Vietnamese public holidays from
+Nager.Date, moves weekend holidays to the next weekday, estimates bridge days
+(a Tuesday holiday bridges the Monday, a Thursday holiday bridges the Friday)
+and appends every future weekday that is not listed yet. New lines are tagged
+"auto, verify" so reviewers can tell them apart from curated entries. Comments
+and existing entries in the YAML file are left untouched.
 
 Usage:
-    python scripts/update_holidays.py [--years 2026 2027]
+    python scripts/update_holidays.py [--years 2027 2028]
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import urllib.request
 from datetime import date, timedelta
@@ -21,126 +29,121 @@ from pathlib import Path
 import yaml  # PyYAML, installed in CI
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BRIDGE_DAYS_FILE = REPO_ROOT / "src" / "vn_market_calendar" / "data" / "bridge_days.yaml"
+SRC_DIR = REPO_ROOT / "src"
+HOLIDAYS_FILE = SRC_DIR / "vn_market_calendar" / "data" / "vn_holidays.yaml"
 
 # Nager.Date public-holiday API (no auth required)
 NAGER_BASE = "https://date.nager.at/api/v3/PublicHolidays/{year}/VN"
 
+AUTO_TAG = "auto, verify"
 
-def fetch_public_holidays(year: int) -> list[date]:
+
+def fetch_public_holidays(year: int) -> dict[date, str]:
+    """Return {date: name} for Vietnamese public holidays in ``year``."""
     url = NAGER_BASE.format(year=year)
-    try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
-            data = json.loads(resp.read())
-        return [date.fromisoformat(h["date"]) for h in data]
-    except Exception as exc:
-        print(f"  Warning: could not fetch {url}: {exc}", file=sys.stderr)
-        return []
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        data = json.loads(resp.read())
+    return {
+        date.fromisoformat(h["date"]): h.get("name") or h.get("localName") or "Public holiday"
+        for h in data
+    }
 
 
-def detect_bridge_days(year: int, public_holidays: list[date]) -> list[date]:
-    """
-    A bridge day is a working day sandwiched between a public holiday and a weekend.
-    Rules (Vietnamese practice):
-    - If a holiday falls on Tuesday -> Monday is a bridge day (off) + Saturday is worked
-    - If a holiday falls on Thursday -> Friday is a bridge day (off) + Saturday is worked
-    """
-    bridges: list[date] = []
-    for h in public_holidays:
-        if h.weekday() == 1:  # Tuesday: bridge Mon
-            candidate = h - timedelta(days=1)
-            if candidate not in public_holidays and candidate not in bridges:
-                bridges.append(candidate)
-        elif h.weekday() == 3:  # Thursday: bridge Fri
-            candidate = h + timedelta(days=1)
-            if candidate not in public_holidays and candidate not in bridges:
-                bridges.append(candidate)
-    return sorted(bridges)
+def next_weekday(d: date, taken: set[date]) -> date:
+    while d.weekday() >= 5 or d in taken:
+        d += timedelta(days=1)
+    return d
 
 
-def load_bridge_days() -> dict:
-    if BRIDGE_DAYS_FILE.exists():
-        with BRIDGE_DAYS_FILE.open() as f:
-            return yaml.safe_load(f) or {}
-    return {}
+def proposed_closures(public_holidays: dict[date, str]) -> dict[date, str]:
+    """Market closures implied by the public holidays of one year."""
+    closures: dict[date, str] = {}
+    for day in sorted(public_holidays):
+        name = public_holidays[day]
+        if day.weekday() >= 5:
+            observed = next_weekday(day, set(public_holidays) | set(closures))
+            closures[observed] = f"{name} observed ({day.strftime('%a')} {day.isoformat()})"
+        else:
+            closures[day] = name
+
+    for day in sorted(closures):
+        if day.weekday() == 1:  # Tuesday: bridge the Monday
+            candidate, label = day - timedelta(days=1), "Bridge before"
+        elif day.weekday() == 3:  # Thursday: bridge the Friday
+            candidate, label = day + timedelta(days=1), "Bridge after"
+        else:
+            continue
+        if candidate not in closures:
+            closures[candidate] = f"{label} {closures[day]} (estimate)"
+    return closures
 
 
-def save_bridge_days(data: dict) -> None:
-    with BRIDGE_DAYS_FILE.open("w") as f:
-        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=True)
+def load_listed_dates(text: str) -> set[date]:
+    data = yaml.safe_load(text) or {}
+    return {date.fromisoformat(str(d)) for d in data.get("holidays", [])}
 
 
-def update_year(data: dict, year: int, confirmed: bool) -> bool:
-    """Returns True if any change was made."""
-    year_key = str(year)
-
-    public_holidays = fetch_public_holidays(year)
-    bridges = detect_bridge_days(year, public_holidays)
-    bridge_str_list = [d.isoformat() for d in bridges]
-
-    existing = data.get(year_key)
-
-    if confirmed:
-        new_entry = {"confirmed": True, "days": bridge_str_list}
+def insert_lines(text: str, year: int, new_lines: list[str]) -> str:
+    """Insert ``new_lines`` at the end of the year's block, creating it if needed."""
+    lines = text.rstrip("\n").split("\n")
+    pattern = re.compile(rf'^\s*-\s*"?{year}-\d\d-\d\d')
+    last = max((i for i, line in enumerate(lines) if pattern.match(line)), default=None)
+    if last is None:
+        lines += ["", f"  # ===== {year} =====", *new_lines]
     else:
-        if isinstance(existing, dict) and existing.get("confirmed"):
-            print(f"  {year}: already confirmed, skipping.")
-            return False
-        new_entry = {"confirmed": False, "days": bridge_str_list}
+        lines[last + 1 : last + 1] = new_lines
+    return "\n".join(lines) + "\n"
 
-    if existing == new_entry:
-        print(f"  {year}: no change.")
-        return False
 
-    data[year_key] = new_entry
-    print(f"  {year}: updated ({'confirmed' if confirmed else 'estimate'}): {bridge_str_list}")
-    return True
+def update_year(text: str, year: int, today: date) -> tuple[str, list[date]]:
+    listed = load_listed_dates(text)
+    closures = proposed_closures(fetch_public_holidays(year))
+    added = sorted(d for d in closures if d not in listed and d >= today)
+    if not added:
+        print(f"  {year}: nothing new.")
+        return text, []
+    new_lines = [f'  - "{d.isoformat()}"  # {closures[d]} ({AUTO_TAG})' for d in added]
+    print(f"  {year}: proposing {[d.isoformat() for d in added]}")
+    return insert_lines(text, year, new_lines), added
+
+
+def validate(added: list[date]) -> None:
+    """Reload the packaged calendar and check every added date is a holiday."""
+    sys.path.insert(0, str(SRC_DIR))
+    from vn_market_calendar import HOSE
+
+    calendar = HOSE()
+    missing = [d.isoformat() for d in added if not calendar.is_holiday(d)]
+    if missing:
+        raise SystemExit(f"Validation failed, not picked up by HOSE calendar: {missing}")
+    print(f"Validation OK: {len(added)} new closure day(s) loaded by the HOSE calendar.")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Update bridge_days.yaml")
+    parser = argparse.ArgumentParser(description="Propose updates for vn_holidays.yaml")
     parser.add_argument("--years", nargs="*", type=int, help="Years to process")
-    parser.add_argument(
-        "--confirm",
-        nargs="*",
-        type=int,
-        default=[],
-        help="Mark these years as confirmed (observed)",
-    )
     args = parser.parse_args()
 
     today = date.today()
-    if args.years:
-        years = args.years
-    else:
-        years = [today.year, today.year + 1]
+    years = args.years or [today.year, today.year + 1]
 
-    data = load_bridge_days()
-    changed = False
-
+    text = HOLIDAYS_FILE.read_text(encoding="utf-8")
+    all_added: list[date] = []
     for year in years:
-        confirmed = year in args.confirm or year < today.year
-        print(f"Processing {year} (confirmed={confirmed})...")
-        if update_year(data, year, confirmed):
-            changed = True
+        print(f"Processing {year}...")
+        try:
+            text, added = update_year(text, year, today)
+        except OSError as exc:
+            raise SystemExit(f"Could not fetch public holidays for {year}: {exc}") from exc
+        all_added += added
 
-    if changed:
-        save_bridge_days(data)
-        print("bridge_days.yaml updated.")
-    else:
+    if not all_added:
         print("No changes needed.")
-        sys.exit(0)
+        return
 
-    sys.path.insert(0, str(REPO_ROOT / "src"))
-    try:
-        from vn_market_calendar.holidays import bridge_days as bd
-
-        for year in years:
-            result = bd(year)
-            print(f"  Validation {year}: {len(result)} bridge days")
-    except Exception as exc:
-        print(f"Validation failed: {exc}", file=sys.stderr)
-        sys.exit(1)
+    HOLIDAYS_FILE.write_text(text, encoding="utf-8")
+    print(f"{HOLIDAYS_FILE.relative_to(REPO_ROOT)} updated.")
+    validate(all_added)
 
 
 if __name__ == "__main__":
