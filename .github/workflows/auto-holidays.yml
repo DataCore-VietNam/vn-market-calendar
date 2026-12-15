@@ -32,15 +32,16 @@ jobs:
       - name: Install package and run tests
         run: |
           pip install -e ".[dev]"
-          pytest tests/test_holidays_engine.py -v
+          pytest -q
       - uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          commit-message: "chore: auto-update bridge_days.yaml"
+          commit-message: "chore(holidays): propose updates to vn_holidays.yaml"
           branch: auto-holidays-update
-          title: "chore: auto-update bridge_days.yaml"
+          title: "chore(holidays): propose updates to vn_holidays.yaml"
           body: |
-            Automated annual bridge day update.
+            Automated annual holiday update. Lines tagged "auto, verify" are estimates:
+            check each date against the official HOSE/HNX closure notice before merging.
             Triggered by: ${{ github.event_name }}
           labels: holidays,automation
           delete-branch: true
